@@ -1,0 +1,14 @@
+# ~/.zshrc.local — machine-specific secrets. Copy to ~/.zshrc.local and fill in.
+# NEVER commit this file with real values. It is gitignored.
+
+# Work-only settings (package registry keys, service accounts, local database)
+# belong here too, and only here.
+
+# AWS (prefer `aws sso login` / a named profile over static keys)
+# export AWS_ACCESS_KEY_ID="..."
+# export AWS_SECRET_ACCESS_KEY="..."
+# export AWS_SESSION_TOKEN="..."
+
+# JDK / toolchain paths (adjust per machine)
+# export CPPFLAGS="-I/usr/local/opt/openjdk@11/include"
+# export PATH="/usr/local/opt/openjdk@11/bin:$PATH"

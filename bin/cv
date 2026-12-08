@@ -1,0 +1,322 @@
+#!/usr/bin/env python3
+"""Open a Claude app session's worktree in Neovim, in its own tmux window.
+
+  cv               pick a session with fzf (newest first), then open it
+  cv <dir>         open that directory (the Claude skill /nvim runs `cv "$PWD"`)
+  cv --pr <n|url>  open a pull request, from inside its repository: fetch it into a review
+                   worktree and open every changed file in its own tab, at its first changed line
+
+Neovim starts with the branch's changed files (against the merge base with the default
+branch, or with a PR's own base branch) in the quickfix list: ]q / [q walk them, ,gd diffs one. A second `cv` on the same
+worktree switches to its window instead of opening another. Run from outside tmux (e.g.
+from the Claude app), it opens the window in your most recent tmux session and puts it on
+screen: a terminal already attached to that session switches to it, otherwise a new iTerm2
+tab (macOS) or Windows Terminal tab (WSL) attaches to it.
+
+On Windows the Claude app runs it through WSL: `wsl.exe --exec bash -lc "~/.dotfiles/bin/cv 'C:\\path'"`.
+A Windows path (C:\\repo or C:/repo) opens as WSL sees it (/mnt/c/repo)."""
+import glob
+import json
+import re
+import os
+import shlex
+import subprocess
+import sys
+import time
+
+SESSION_GLOBS = [
+    os.path.expanduser("~/Library/Application Support/Claude/claude-code-sessions/*/*/local_*.json"),
+    "/mnt/c/Users/*/AppData/Roaming/Claude/claude-code-sessions/*/*/local_*.json",  # WSL: the Windows app
+]
+WSL = bool(os.environ.get("WSL_DISTRO_NAME"))
+
+
+def wsl_path(path):
+    """C:\\repo or C:/repo -> /mnt/c/repo, where WSL mounts Windows drives; other paths unchanged."""
+    m = re.match(r"^([A-Za-z]):[\\/]*(.*)$", path)
+    if not m:
+        return path
+    rest = m.group(2).replace("\\", "/").rstrip("/")
+    return f"/mnt/{m.group(1).lower()}" + (f"/{rest}" if rest else "")
+
+
+def dev_path(path, home):
+    """PATH with what zshrc would add first: mise's runtimes (node/npm, which mason and the
+    TypeScript server need), ~/bin (fd on Ubuntu), ~/.dotfiles/bin and ~/.local/bin. cv may run
+    from a bare `bash -lc` (the Windows Claude app goes through wsl.exe), which reads no zshrc."""
+    wanted = [f"{home}/.local/share/mise/shims", f"{home}/bin", f"{home}/.dotfiles/bin", f"{home}/.local/bin"]
+    rest = [p for p in path.split(":") if p and p not in wanted]
+    return ":".join(wanted + rest)
+
+
+def windows_terminal_attach(session, distro):
+    """The command that opens a Windows Terminal tab attached to a WSL tmux session."""
+    wsl = ["wsl.exe", "-d", distro] if distro else ["wsl.exe"]
+    return ["wt.exe", "-w", "0", "new-tab", "--title", "nvim", *wsl, "--exec", "tmux", "attach-session", "-t", session]
+
+
+def git_env(path):
+    """A worktree the Windows Claude app made has a .git file naming C:/.../.git/worktrees/<name>,
+    which git in WSL can't follow. Returns GIT_DIR / GIT_WORK_TREE pointing at it as WSL sees it,
+    or {} when git manages by itself."""
+    d = os.path.abspath(path)
+    while True:
+        dot_git = os.path.join(d, ".git")
+        if os.path.isdir(dot_git):
+            return {}
+        if os.path.isfile(dot_git):
+            with open(dot_git) as f:
+                gitdir = f.read().strip().removeprefix("gitdir:").strip()
+            linux = wsl_path(gitdir)
+            return {"GIT_DIR": linux, "GIT_WORK_TREE": d} if linux != gitdir else {}
+        parent = os.path.dirname(d)
+        if parent == d:
+            return {}
+        d = parent
+
+
+def with_git_env(path):
+    return {**os.environ, **git_env(path)}
+
+
+def git(cwd, *args):
+    r = subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True, env=with_git_env(cwd))
+    return r.stdout.strip() if r.returncode == 0 else ""
+
+
+def ago(ms):
+    s = time.time() - ms / 1000
+    for unit, n in (("d", 86400), ("h", 3600), ("m", 60)):
+        if s >= n:
+            return f"{int(s // n)}{unit}"
+    return "now"
+
+
+def worktrees(repo, cache={}):
+    """branch -> worktree path, for every worktree of repo."""
+    if repo not in cache:
+        cache[repo], path = {}, None
+        for line in git(repo, "worktree", "list", "--porcelain").splitlines():
+            if line.startswith("worktree "):
+                path = line[9:]
+            elif line.startswith("branch refs/heads/"):
+                cache[repo][line[18:]] = path
+    return cache[repo]
+
+
+def sessions():
+    """(repo, branch) pairs the Claude app sessions worked on, newest session first.
+    A session's branches come from the branches it wrote, its open PRs and its worktree."""
+    found = {}
+    for f in (f for g in SESSION_GLOBS for f in glob.glob(g)):
+        try:
+            d = json.load(open(f))
+        except (OSError, ValueError):
+            continue
+        if d.get("isArchived"):
+            continue
+        anchors = d.get("gitAnchors") or []
+        repo = wsl_path(anchors[0]["gitRoot"] if anchors else d.get("cwd") or "")
+        pairs = [tuple(w.split("\0", 1)) for w in d.get("writtenBranches") or [] if "\0" in w]
+        pairs = [(wsl_path(r), b) for r, b in pairs]
+        pairs += [(repo, p["branch"], p.get("prNumber"), p.get("state")) for p in d.get("prs") or [] if p.get("branch")]
+        if d.get("worktreePath") and d.get("branch"):
+            pairs.append((repo, d["branch"]))
+        ts = int(d.get("lastActivityAt") or 0)
+        for repo_, branch, *pr in pairs:
+            if branch in ("master", "main") or not os.path.isdir(repo_):
+                continue
+            key = (repo_, branch)
+            old = found.get(key)
+            if old and old[0] >= ts and (old[3] or not pr):
+                continue
+            found[key] = (ts, d.get("title") or "(untitled)", pr[0] if pr else None, pr[1] if pr else None)
+    for (repo, branch), (ts, title, pr, state) in sorted(found.items(), key=lambda kv: -kv[1][0]):
+        if state in ("MERGED", "CLOSED"):
+            continue
+        path = worktrees(repo).get(branch)
+        if not path and not git(repo, "rev-parse", "--verify", "-q", f"refs/heads/{branch}"):
+            continue  # branch deleted
+        mark = "●" if path else "○"
+        prs = f"#{pr} " if pr else ""
+        yield f"{ago(ts):>4} {mark} {branch[:44]:<44}  {prs}{title}\t{repo}\t{branch}\t{path or ''}"
+
+
+def pick():
+    preview = ("git -C {2} log --oneline --color -8 {3} --not $(git -C {2} symbolic-ref --short "
+               "refs/remotes/origin/HEAD 2>/dev/null || echo origin/master); echo; "
+               "[ -n {4} ] && git -C {4} -c color.ui=always status --short | head -30 || echo '(no worktree yet: one is made on open)'")
+    r = subprocess.run(["fzf", "--ansi", "--delimiter=\t", "--with-nth=1", "--no-sort",
+                        "--header=Claude session branches, newest first  (● has a worktree, ○ one gets made)", "--preview", preview,
+                        "--preview-window=down,45%"],
+                       input="\n".join(sessions()), capture_output=True, text=True)
+    if r.returncode != 0:
+        return None
+    _, repo, branch, path = r.stdout.rstrip("\n").split("\t")
+    if path:
+        return path
+    path = os.path.join(repo, ".claude", "worktrees", "review-" + branch.replace("/", "-"))
+    subprocess.run(["git", "-C", repo, "worktree", "add", "-q", path, branch], check=True)
+    return path
+
+
+def run(*cmd, cwd=None):
+    r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, env=with_git_env(cwd or os.getcwd()))
+    if r.returncode != 0:
+        sys.exit(f"cv: {' '.join(cmd[:3])} failed: {r.stderr.strip()}")
+    return r.stdout
+
+
+def review_pr(ref):
+    """Fetch a PR into a review worktree: its branch's own worktree when there is one, else a
+    detached one at the PR's head. Returns the worktree, a window name and the merge base with the
+    PR's base branch, so a stacked PR shows only its own files."""
+    repo = git(os.getcwd(), "rev-parse", "--show-toplevel") or sys.exit("cv: run --pr from inside the PR's repository")
+    pr = json.loads(run("gh", "pr", "view", ref, "--json", "number,headRefName,baseRefName", cwd=repo))
+    head, base = pr["headRefName"], pr["baseRefName"]
+    run("git", "-C", repo, "fetch", "-q", "origin", head, base)
+    root = worktrees(repo).get(head)
+    if not root:
+        # Short, because xtabline's right corner shows the cwd: a long one leaves no room for the tabs
+        # in an 80-column terminal, and xtabline then fails on every redraw (E684)
+        root = os.path.join(repo, ".claude", "worktrees", f"review-pr{pr['number']}")
+        if not os.path.isdir(root):
+            run("git", "-C", repo, "worktree", "add", "-q", "--detach", root, f"origin/{head}")
+        elif git(root, "status", "--porcelain"):
+            print(f"cv: {root} has local edits, so it stays at its commit", file=sys.stderr)
+        else:
+            run("git", "-C", root, "checkout", "-q", "--detach", f"origin/{head}")
+    return root, f"#{pr['number']}", git(root, "merge-base", "HEAD", f"origin/{base}")
+
+
+def base_ref(cwd):
+    head = git(cwd, "symbolic-ref", "--short", "refs/remotes/origin/HEAD") or "origin/master"
+    return git(cwd, "merge-base", "HEAD", head)
+
+
+def tmux(*args):
+    return subprocess.run(["tmux", *args], capture_output=True, text=True)
+
+
+# Lists the files changed since @BASE@ in the quickfix list, and puts each tab's cursor on its file's
+# first changed line. One line, because nvim takes it as a single -c command.
+CHANGED_LUA = (
+    "lua local first, file = {} "
+    "for _, l in ipairs(vim.fn.systemlist({'git', 'diff', '-U0', '--relative', '--no-color', '--no-ext-diff', "
+    "'--src-prefix=a/', '--dst-prefix=b/', '@BASE@'})) do "
+    "local path = l:match('^%+%+%+ (.*)') "
+    "if path then file = path:match('^b/(.*)') "
+    "elseif file and not first[file] then local n = l:match('^@@ %-%S+ %+(%d+)') "
+    "if n then first[file] = math.max(tonumber(n), 1) end end end "
+    "local f = vim.fn.systemlist({'git', 'diff', '--name-only', '--relative', '@BASE@'}) "
+    "vim.fn.setqflist({}, ' ', {title = 'changed since @SHORT@', items = vim.tbl_map("
+    "function(n) return {filename = n, lnum = first[n] or 1} end, f)}) "
+    "for _, w in ipairs(vim.tbl_map(vim.api.nvim_tabpage_get_win, vim.api.nvim_list_tabpages())) do "
+    "local n = first[vim.fn.fnamemodify(vim.api.nvim_buf_get_name(vim.api.nvim_win_get_buf(w)), ':.')] "
+    "if n and pcall(vim.api.nvim_win_set_cursor, w, {n, 0}) then "
+    "vim.api.nvim_win_call(w, function() vim.cmd('normal! zz') end) end end "
+    "if #f > 0 then local sb = vim.o.switchbuf vim.o.switchbuf = 'useopen' "
+    "vim.cmd('silent! cfirst') vim.o.switchbuf = sb end"
+)
+
+
+def open_in_tmux(root, name=None, base=None, pr=False):
+    name = name or git(root, "branch", "--show-current").removeprefix("claude/").removeprefix("worktree-") \
+        or os.path.basename(root)
+    inside = bool(os.environ.get("TMUX"))
+    if not inside and tmux("has-session").returncode != 0:
+        tmux("new-session", "-d", "-s", "0")
+
+    # already open? switch to it
+    for line in tmux("list-windows", "-a", "-F", "#{session_name}:#{window_index}\t#{@cv_root}").stdout.splitlines():
+        target, _, r = line.partition("\t")
+        if r == root:
+            tmux("select-window", "-t", target)
+            return target
+
+    base = base or base_ref(root)
+    cmd = "nvim"
+    if base:  # changed files of the branch, plus uncommitted ones, into the quickfix list
+        files = git(root, "diff", "--name-only", "--relative", "--diff-filter=d", base).splitlines() if pr else []
+        if pr:  # gitsigns marks the PR's lines, not just local edits (nvim/lua/config/git.lua)
+            cmd += " --cmd " + shlex.quote(f"let g:cv_base = '{base}'")
+        if files:  # -p opens at most 'tabpagemax' tabs, 10 by default
+            cmd += f" --cmd 'set tabpagemax={max(len(files), 10)}' -p " + " ".join(map(shlex.quote, files))
+        cmd += " -c " + shlex.quote(CHANGED_LUA.replace("@BASE@", base).replace("@SHORT@", base[:8]))
+    args = ["new-window", "-P", "-F", "#{session_name}:#{window_index}", "-n", name[:24], "-c", root]
+    env = {"PATH": dev_path(os.environ.get("PATH", ""), os.path.expanduser("~")), **git_env(root)}
+    for key, value in env.items():  # git_env: so nvim's git plugins can follow a Windows-made worktree
+        args += ["-e", f"{key}={value}"]
+    if not inside:
+        last = tmux("list-sessions", "-F", "#{session_last_attached} #{session_name}").stdout.split("\n")
+        session = max(last, key=lambda l: int(l.split(" ")[0] or 0)).split(" ", 1)[1]
+        args += ["-t", f"{session}:"]
+    target = tmux(*args, f"exec {cmd}").stdout.strip()
+    tmux("set-option", "-w", "-t", target, "@cv_root", root)
+    return target
+
+
+ITERM_ATTACH = """tell application "iTerm"
+    activate
+    if (count of windows) is 0 then
+        create window with default profile
+    else
+        tell current window to create tab with default profile
+    end if
+    tell current session of current window to write text "%s"
+end tell"""
+
+
+def show_on_windows(session, attached):
+    """WSL: a terminal already on the session has switched; otherwise open a Windows Terminal tab on it."""
+    if attached:
+        return
+    cmd = windows_terminal_attach(session, os.environ.get("WSL_DISTRO_NAME"))
+    try:
+        subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError:
+        print(f"cv: couldn't start Windows Terminal; run: wsl.exe --exec tmux attach -t {session}", file=sys.stderr)
+
+
+def show(target):
+    """Put the window on screen: switch whatever terminal is on its session to it, or attach a new
+    iTerm2 tab (macOS) or Windows Terminal tab (WSL)."""
+    if os.environ.get("TMUX"):
+        tmux("switch-client", "-t", target)
+        return
+    session = target.split(":", 1)[0]
+    clients = tmux("list-clients", "-t", session, "-F", "#{client_tty}").stdout.split()
+    for tty in clients:
+        tmux("switch-client", "-c", tty, "-t", target)
+    if WSL:
+        show_on_windows(session, bool(clients))
+        return
+    if clients:
+        subprocess.run(["open", "-a", "iTerm"])
+        return
+    attach = f"tmux attach-session -t {shlex.quote(session)}"
+    r = subprocess.run(["osascript", "-e", ITERM_ATTACH % attach], capture_output=True, text=True)
+    if r.returncode != 0:
+        print(f"cv: couldn't open iTerm2 ({r.stderr.strip()}); run: {attach}", file=sys.stderr)
+
+
+def main():
+    if sys.argv[1:2] == ["--pr"]:
+        if len(sys.argv) < 3:
+            sys.exit("cv: --pr needs a PR number or URL")
+        root, name, base = review_pr(sys.argv[2])
+        target = open_in_tmux(root, name, base, pr=True)
+    else:
+        path = wsl_path(sys.argv[1]) if len(sys.argv) > 1 else pick()
+        if not path:
+            return
+        root = git(os.path.abspath(path), "rev-parse", "--show-toplevel")
+        if not root:
+            sys.exit(f"cv: {path} is not in a git repository")
+        target = open_in_tmux(root)
+    show(target)
+    print(f"cv: {root} → tmux {target}")
+
+
+if __name__ == "__main__":
+    main()
